@@ -115,6 +115,19 @@ pub fn tokenize_spans(sql: &str) -> Vec<SpannedToken> {
                 );
                 index = next;
             }
+            '[' => {
+                let start = index;
+                let (text, next) = consume_quoted_identifier(&chars, index + 1, ']');
+                push_token(
+                    &mut tokens,
+                    Token::QuotedId(text),
+                    start,
+                    next,
+                    &byte_offsets,
+                    sql.len(),
+                );
+                index = next;
+            }
             '|' if chars.get(index + 1) == Some(&'|') => {
                 push_token(
                     &mut tokens,
@@ -510,8 +523,8 @@ fn consume_quoted_identifier(chars: &[char], mut index: usize, quote: char) -> (
     while index < chars.len() {
         let c = chars[index];
         if c == quote {
-            if quote == '"' && chars.get(index + 1) == Some(&'"') {
-                text.push('"');
+            if matches!(quote, '"' | '`') && chars.get(index + 1) == Some(&quote) {
+                text.push(quote);
                 index += 2;
                 continue;
             }
@@ -741,11 +754,12 @@ mod tests {
     #[test]
     fn tokenizes_string_literals_and_quoted_identifiers() {
         assert_eq!(
-            tokenize("'it''s fine' \"column name\" `other col`"),
+            tokenize("'it''s fine' \"column name\" `other col` [bracket col]"),
             vec![
                 Token::StringLit("it's fine".to_string()),
                 Token::QuotedId("column name".to_string()),
                 Token::QuotedId("other col".to_string()),
+                Token::QuotedId("bracket col".to_string()),
             ]
         );
         assert_eq!(
@@ -769,6 +783,14 @@ mod tests {
                 Token::Word("from".to_string()),
                 Token::Word("t".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn tokenizes_escaped_backticks_in_quoted_identifiers() {
+        assert_eq!(
+            tokenize("`idx_other``odd`"),
+            vec![Token::QuotedId("idx_other`odd".to_string())]
         );
     }
 
