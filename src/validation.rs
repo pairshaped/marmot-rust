@@ -126,6 +126,27 @@ pub fn validate_connection(
     })
 }
 
+/// Validate only the schema shape: views and applied migrations. Use this inside a
+/// write transaction on a live database; the whole-database integrity and
+/// foreign-key scans take seconds on large files and would hold the write lock
+/// that long. Run `validate_connection` on a read-only connection afterward.
+pub fn validate_schema_connection(
+    connection: &Connection,
+    config: &ValidationConfig,
+) -> Result<ValidationReport, ValidationError> {
+    let checks = vec![
+        view_check(connection, &config.source_root),
+        migration_check(connection, &config.migrations_dir, &config.migration_table),
+    ];
+    let runtime = runtime_report(connection)?;
+
+    Ok(ValidationReport {
+        database: config.database.display().to_string(),
+        checks,
+        runtime,
+    })
+}
+
 fn integrity_check(connection: &Connection, mode: IntegrityMode) -> ValidationCheck {
     let (name, pragma) = match mode {
         IntegrityMode::Quick => ("quick_check", "PRAGMA quick_check"),
@@ -380,6 +401,37 @@ mod tests {
             .query_row("SELECT identity_key('UPPER')", [], |row| row.get(0))
             .unwrap();
         assert_eq!(key, "upper");
+    }
+
+    #[test]
+    fn schema_validation_checks_shape_without_whole_database_scans() {
+        let (_temporary, config) = fixture();
+        let connection = Connection::open(&config.database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO registrations (id, user_id) VALUES (1, 99);",
+            )
+            .unwrap();
+
+        let schema = validate_schema_connection(&connection, &config).unwrap();
+        assert!(schema.passed());
+        assert!(schema.checks.iter().all(|check| !matches!(
+            check.name,
+            "foreign_keys" | "quick_check" | "integrity_check"
+        )));
+        assert!(!validate_connection(&connection, &config).unwrap().passed());
+
+        fs::write(
+            config.migrations_dir.join("002_add_events.sql"),
+            "CREATE TABLE events (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        assert!(
+            !validate_schema_connection(&connection, &config)
+                .unwrap()
+                .passed()
+        );
     }
 
     #[test]
