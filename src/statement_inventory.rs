@@ -540,6 +540,76 @@ mod tests {
     }
 
     #[test]
+    fn statements_swapping_files_keep_their_history_unless_their_text_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir_all(root.join("app/src")).unwrap();
+        fs::write(
+            root.join("app/marmot.toml"),
+            "[tools.marmot]\nsource_root='src'\n",
+        )
+        .unwrap();
+        for name in ["a", "b"] {
+            fs::write(root.join(format!("app/src/{name}.rs")), "").unwrap();
+        }
+        let first = "-- func: first\nselect id from alpha\n";
+        let second = "-- func: second\nselect id from beta\n";
+        fs::write(
+            root.join("app/src/a.sql"),
+            format!("-- func: keep_a\nselect 10\n\n{first}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/src/b.sql"),
+            format!("-- func: keep_b\nselect 20\n\n{second}"),
+        )
+        .unwrap();
+        git(root, &["init", "-b", "master"]);
+        git(root, &["config", "user.name", "Dave Rapin"]);
+        git(root, &["config", "user.email", "dave@rapin.com"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Before swap"]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        fs::write(
+            root.join("app/src/a.sql"),
+            format!("-- func: keep_a\nselect 10\n\n{second}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("app/src/b.sql"),
+            format!("-- func: keep_b\nselect 20\n\n{first}"),
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Swap two statements"]);
+        let request = |base: &str| Request {
+            repository: root.into(),
+            platform_root: "app".into(),
+            base: base.into(),
+            owner_configs: vec!["marmot.toml".into()],
+            before_owner_configs: None,
+        };
+        let swapped = run(&request(&base)).unwrap();
+        assert!(
+            swapped.changes.is_empty(),
+            "two statements that swap files with identical SQL keep their history: {:?}",
+            swapped.changes
+        );
+        let before_edit = git(root, &["rev-parse", "HEAD"]);
+        fs::write(
+            root.join("app/src/a.sql"),
+            "-- func: keep_a\nselect 10\n\n-- func: second\nselect id from beta where id=@id\n",
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Edit one swapped statement"]);
+        let edited = run(&request(&before_edit)).unwrap();
+        assert_eq!(edited.changes.len(), 1);
+        assert_eq!(edited.changes[0].statement, "src/a.sql#second");
+        assert!(edited.changes[0].before.is_some() && edited.changes[0].after.is_some());
+    }
+
+    #[test]
     fn inventory_finds_only_changed_owned_raw_statements_without_a_database() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
