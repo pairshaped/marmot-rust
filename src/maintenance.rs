@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
-pub const SUPPORTED_SQLITE_VERSION: &str = "3.50.2";
+pub const SUPPORTED_SQLITE_VERSION: &str = "3.51.3";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OptimizeScope {
