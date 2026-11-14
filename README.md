@@ -865,7 +865,9 @@ prior version. Repeated `--owner-config PATH` selects companion roots whose
 configured database and scalar declarations match the check configuration.
 
 `marmot changed-statements --base REV --owner-config marmot.toml` inventories raw
-SQL changes between a committed base and HEAD. `--repo-root` and `--platform-root`
+SQL changes between a committed base and HEAD. A statement whose SQL text is
+identical in a renamed file, or moved to another file with the same function and
+column choice, is not a change: its label moved and its history stays. `--repo-root` and `--platform-root`
 default to the current directory. Repeat `--owner-config` for multiple owners;
 `--before-owner-config` supplies the prior owner registry when it differs.
 Use this inventory to choose statements for application-owned measurement.

@@ -350,9 +350,13 @@ pub fn run(request: &Request) -> InventoryResult<Inventory> {
         for key in labels {
             let old = before.remove(&key);
             let new = after.remove(&key);
-            if old.as_ref().zip(new.as_ref()).is_some_and(|(old, new)| {
-                old.source_sha256 == new.source_sha256 && old.statement == new.statement
-            }) {
+            // A statement keeps its history through a file move: identical SQL text needs no
+            // new measurement even though its path-based label changed.
+            if old
+                .as_ref()
+                .zip(new.as_ref())
+                .is_some_and(|(old, new)| old.source_sha256 == new.source_sha256)
+            {
                 continue;
             }
             changes.push(Change {
@@ -368,11 +372,49 @@ pub fn run(request: &Request) -> InventoryResult<Inventory> {
             });
         }
     }
+    drop_statement_moves(&mut changes);
     Ok(Inventory {
         base_commit,
         candidate_commit,
         changes,
     })
+}
+
+/// A statement that moves to another file with the same function name, column choice and SQL
+/// text keeps its history. Only a unique removed and added pair counts as a move.
+fn drop_statement_moves(changes: &mut Vec<Change>) {
+    let function = |version: &Version| version.statement.rsplit('#').next().map(str::to_owned);
+    let key = |change: &Change, version: &Version| {
+        (
+            function(version),
+            change.column.clone(),
+            version.source_sha256.clone(),
+        )
+    };
+    let mut removed = BTreeMap::<_, Vec<usize>>::new();
+    let mut added = BTreeMap::<_, Vec<usize>>::new();
+    for (index, change) in changes.iter().enumerate() {
+        match (&change.before, &change.after) {
+            (Some(before), None) => removed.entry(key(change, before)).or_default().push(index),
+            (None, Some(after)) => added.entry(key(change, after)).or_default().push(index),
+            _ => {}
+        }
+    }
+    let moved = removed
+        .iter()
+        .filter_map(
+            |(key, from)| match (from.as_slice(), added.get(key)?.as_slice()) {
+                ([from], [to]) => Some([*from, *to]),
+                _ => None,
+            },
+        )
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    let mut index = 0;
+    changes.retain(|_| {
+        index += 1;
+        !moved.contains(&(index - 1))
+    });
 }
 
 #[cfg(test)]
@@ -619,23 +661,10 @@ mod tests {
             before_owner_configs: None,
         })
         .unwrap();
-        assert_eq!(
-            renamed.changes.len(),
-            4,
-            "a file move retains before/after statement pairs"
+        assert!(
+            renamed.changes.is_empty(),
+            "a file move that keeps the SQL text retains its measurement history"
         );
-        assert!(renamed.changes.iter().all(|change| {
-            change.statement.starts_with("src/renamed.sql#")
-                && change
-                    .before
-                    .as_ref()
-                    .zip(change.after.as_ref())
-                    .is_some_and(|(before, after)| {
-                        before.sql_file == "app/src/people.sql"
-                            && after.sql_file == "app/src/renamed.sql"
-                            && before.source_sha256 == after.source_sha256
-                    })
-        }));
         let before_choices = git(root, &["rev-parse", "HEAD"]);
         let renamed_sql = root.join("app/src/renamed.sql");
         let source = fs::read_to_string(&renamed_sql).unwrap();
@@ -670,6 +699,82 @@ mod tests {
                 other => panic!("Unexpected changed column: {other:?}"),
             }
         }
+        fs::rename(
+            root.join("app/src/renamed.sql"),
+            root.join("app/src/moved.sql"),
+        )
+        .unwrap();
+        fs::rename(
+            root.join("app/src/renamed.rs"),
+            root.join("app/src/moved.rs"),
+        )
+        .unwrap();
+        let moved_sql = root.join("app/src/moved.sql");
+        let source = fs::read_to_string(&moved_sql).unwrap();
+        fs::write(
+            &moved_sql,
+            source.replace(
+                "select id from people where id=@id",
+                "select id from people where id=@id and active=1",
+            ),
+        )
+        .unwrap();
+        let before_move = git(root, &["rev-parse", "HEAD"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Move and edit fixture"]);
+        let moved = run(&Request {
+            repository: root.into(),
+            platform_root: "app".into(),
+            base: before_move,
+            owner_configs: vec!["marmot.toml".into()],
+            before_owner_configs: None,
+        })
+        .unwrap();
+        assert_eq!(
+            moved.changes.len(),
+            1,
+            "a moved file measures only the statements whose SQL text changed"
+        );
+        let change = &moved.changes[0];
+        assert_eq!(change.statement, "src/moved.sql#selected");
+        let (before, after) = (
+            change.before.as_ref().unwrap(),
+            change.after.as_ref().unwrap(),
+        );
+        assert_eq!(before.sql_file, "app/src/renamed.sql");
+        assert_eq!(before.statement, "src/renamed.sql#selected");
+        assert_eq!(after.sql_file, "app/src/moved.sql");
+        assert_ne!(before.source_sha256, after.source_sha256);
+        fs::write(root.join("app/src/other.sql"), "-- func: other\nselect 1\n").unwrap();
+        fs::write(root.join("app/src/other.rs"), "").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Second companion fixture"]);
+        let before_statement_move = git(root, &["rev-parse", "HEAD"]);
+        let moved_sql = root.join("app/src/moved.sql");
+        let source = fs::read_to_string(&moved_sql).unwrap();
+        let block = "-- func: selected\nselect id from people where id=@id and active=1\n";
+        assert!(source.contains(block));
+        fs::write(&moved_sql, source.replace(&format!("{block}\n"), "")).unwrap();
+        fs::write(
+            root.join("app/src/other.sql"),
+            format!("-- func: other\nselect 1\n\n{block}"),
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-m", "Move one statement fixture"]);
+        let statement_move = run(&Request {
+            repository: root.into(),
+            platform_root: "app".into(),
+            base: before_statement_move,
+            owner_configs: vec!["marmot.toml".into()],
+            before_owner_configs: None,
+        })
+        .unwrap();
+        assert!(
+            statement_move.changes.is_empty(),
+            "a statement moved between files with identical SQL keeps its history: {:?}",
+            statement_move.changes
+        );
         fs::create_dir_all(root.join("app/src/nested")).unwrap();
         fs::write(
             root.join("app/src/nested/marmot.toml"),
