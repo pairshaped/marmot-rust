@@ -28,10 +28,8 @@ impl BaselineEntry {
         if self.statement != current.statement {
             return false;
         }
-        if self.fingerprint == current.fingerprint
-            && self.plan_hash == current.plan_hash
-            && self.findings == current.findings
-        {
+        // A source edit can retain exactly the same physical work.
+        if self.plan_hash == current.plan_hash && self.findings == current.findings {
             return true;
         }
         if self.findings == current.findings
