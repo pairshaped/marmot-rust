@@ -752,17 +752,28 @@ fn migrate_cli_init_sql_validates_application_function_views() {
         String::from_utf8_lossy(&validation.stdout),
         String::from_utf8_lossy(&validation.stderr)
     );
-    for (declarations, expected) in [
-        ("", "no such function: email_identity_key"),
-        ("-- marmot: scalar email_identity_key -1\n", "arity 0..127"),
+    for (declarations, expected, setup_error) in [
+        ("", "no such function: email_identity_key", false),
+        (
+            "-- marmot: scalar email_identity_key -1\n",
+            "arity 0..127",
+            true,
+        ),
     ] {
         fs::write(&init, declarations).unwrap();
         let rejected = validation_command.output().unwrap();
         assert!(!rejected.status.success());
+        // Invalid declarations are setup errors on stderr; view failures are
+        // validation report details on stdout.
+        let output = if setup_error {
+            &rejected.stderr
+        } else {
+            &rejected.stdout
+        };
         assert!(
-            String::from_utf8_lossy(&rejected.stdout).contains(expected),
+            String::from_utf8_lossy(output).contains(expected),
             "{}",
-            String::from_utf8_lossy(&rejected.stdout)
+            String::from_utf8_lossy(output)
         );
     }
     let connection = Connection::open(database).unwrap();

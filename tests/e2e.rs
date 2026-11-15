@@ -6,6 +6,22 @@ use marmot::model::ConnectionAccess;
 use marmot::{Config, Error, Target, analyze_project, emit_project};
 use rusqlite::Connection;
 
+fn write_cargo_manifest(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+    let mut fixture: toml::Value =
+        toml::from_str(std::str::from_utf8(contents.as_ref()).unwrap()).unwrap();
+    if let Some(dependency) = fixture
+        .get_mut("dependencies")
+        .and_then(|deps| deps.get_mut("rusqlite"))
+    {
+        dependency.as_table_mut().unwrap().insert(
+            "version".into(),
+            manifest["dependencies"]["rusqlite"]["version"].clone(),
+        );
+    }
+    fs::write(path, toml::to_string(&fixture).unwrap())
+}
+
 fn write_sql_file(module_path: &Path, file_name: &str, sql: impl AsRef<str>) {
     fs::create_dir_all(module_path.parent().unwrap()).unwrap();
     fs::write(module_path.with_extension("rs"), "").unwrap();
@@ -1375,7 +1391,7 @@ fn create_runtime_schema(conn: &Connection) {
 fn write_temporal_runtime_crate(root: &std::path::Path) {
     let runtime = root.join("runtime");
     fs::create_dir_all(runtime.join("src/generated")).unwrap();
-    fs::write(
+    write_cargo_manifest(
         runtime.join("Cargo.toml"),
         r#"
 [package]
@@ -1385,7 +1401,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled", "column_metadata"] }
+rusqlite = { features = ["bundled", "column_metadata"] }
 "#
         .to_owned()
             + &format!("marmot = {{ path = {:?} }}\n", env!("CARGO_MANIFEST_DIR")),
@@ -1504,7 +1520,7 @@ mod tests {
 fn write_runtime_crate(root: &std::path::Path) {
     let runtime = root.join("runtime");
     fs::create_dir_all(runtime.join("src")).unwrap();
-    fs::write(
+    write_cargo_manifest(
         runtime.join("Cargo.toml"),
         r#"
 [package]
@@ -1514,7 +1530,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled", "column_metadata"] }
+rusqlite = { features = ["bundled", "column_metadata"] }
 "#
         .to_owned()
             + &format!("marmot = {{ path = {:?} }}\n", env!("CARGO_MANIFEST_DIR")),
@@ -2158,7 +2174,7 @@ fn value_set_rust_emission_compiles_private_and_test_only_types_without_dead_cod
         );
         assert_eq!(generated.contains("enum NoticeStatus"), emission != "none");
         let runtime = config.source_root.parent().unwrap();
-        fs::write(runtime.join("Cargo.toml"), "[package]\nname='marmot-visibility-owner'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrusqlite={version='0.37',features=['bundled']}\n").unwrap();
+        write_cargo_manifest(runtime.join("Cargo.toml"), "[package]\nname='marmot-visibility-owner'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrusqlite={features=['bundled']}\n").unwrap();
         let body = match emission {
             "always" | "public_adapter" => {
                 "pub fn encode() -> &'static str { value_sets::NoticeStatus::Draft.as_str() }"
@@ -2178,7 +2194,7 @@ fn value_set_rust_emission_compiles_private_and_test_only_types_without_dead_cod
         fs::write(config.source_root.join("lib.rs"), format!("#![deny(warnings)]\n#[path=\"generated/sql/value_sets.rs\"] pub mod value_sets;\n{body}\n")).unwrap();
         let consumer = runtime.join("consumer");
         fs::create_dir_all(consumer.join("src")).unwrap();
-        fs::write(consumer.join("Cargo.toml"), "[package]\nname='marmot-visibility-consumer'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nmarmot-visibility-owner={path='..'}\n").unwrap();
+        write_cargo_manifest(consumer.join("Cargo.toml"), "[package]\nname='marmot-visibility-consumer'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nmarmot-visibility-owner={path='..'}\n").unwrap();
         let external_type = if emission == "public_adapter" {
             "pub use marmot_visibility_owner::value_sets::NoticeStatus;\n"
         } else {
@@ -2256,7 +2272,7 @@ fn value_set_runtime_rejects_unknown_reads_and_growth_breaks_exhaustive_matches(
     let project = analyze_project(&config).unwrap();
     emit_project(&config, &project).unwrap();
     let runtime = config.source_root.parent().unwrap();
-    fs::write(
+    write_cargo_manifest(
         runtime.join("Cargo.toml"),
         r#"
 [package]
@@ -2265,7 +2281,7 @@ version = "0.0.0"
 edition = "2024"
 [workspace]
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { features = ["bundled"] }
 "#,
     )
     .unwrap();
@@ -2625,7 +2641,7 @@ fn scoped_id_cross_owner_runtime_and_compile_boundaries() {
         } else {
             "scope_home = { path = \"../home\" }\n"
         };
-        fs::write(dir.path().join(owner).join("Cargo.toml"),format!("[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nrusqlite = {{ version = \"0.37\", features = [\"bundled\"] }}\n{dependency}")).unwrap();
+        write_cargo_manifest(dir.path().join(owner).join("Cargo.toml"),format!("[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nrusqlite = {{ features = [\"bundled\"] }}\n{dependency}")).unwrap();
         let declaration = if owner == "home" {
             "extern crate self as scope_home;\n#[path = \"generated/sql/scoped_ids.rs\"] pub mod scoped_ids;\n"
         } else {
@@ -2645,7 +2661,7 @@ fn scoped_id_cross_owner_runtime_and_compile_boundaries() {
         )
         .unwrap();
     }
-    fs::write(
+    write_cargo_manifest(
         dir.path().join("Cargo.toml"),
         r#"
 [package]
@@ -2658,7 +2674,7 @@ members = ["home", "gate_a", "gate_b"]
 scope_home = { path = "home" }
 scope_gate_a = { path = "gate_a" }
 scope_gate_b = { path = "gate_b" }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { features = ["bundled"] }
 "#,
     )
     .unwrap();
@@ -2973,7 +2989,7 @@ fn value_set_attributes_preserve_serde_typescript_and_schema_contracts() {
     fs::write(path, toml::to_string(&registry).unwrap()).unwrap();
     emit_project(&config, &analyze_project(&config).unwrap()).unwrap();
     let runtime = config.source_root.parent().unwrap();
-    fs::write(
+    write_cargo_manifest(
         runtime.join("Cargo.toml"),
         r#"
 [package]
@@ -2984,7 +3000,7 @@ edition = "2024"
 [features]
 schema = ["dep:schemars"]
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ts-rs = "12.0.1"
@@ -3272,7 +3288,7 @@ fn value_set_snapshot_and_insert_select_execute_through_generated_bindings() {
     let project = analyze_project(&config).unwrap();
     emit_project(&config, &project).unwrap();
     let runtime = config.source_root.parent().unwrap();
-    fs::write(
+    write_cargo_manifest(
         runtime.join("Cargo.toml"),
         format!(
             r#"
@@ -3282,7 +3298,7 @@ version = "0.0.0"
 edition = "2024"
 [workspace]
 [dependencies]
-rusqlite = {{ version = "0.37", features = ["bundled"] }}
+rusqlite = {{ features = ["bundled"] }}
 marmot = {{ path = {:?} }}
 "#,
             env!("CARGO_MANIFEST_DIR")
