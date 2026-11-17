@@ -1,5 +1,28 @@
 use std::fs;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
+
+// Linux refuses to exec a file that any process still has open for writing,
+// and a child forked by another test thread holds a copy of every descriptor
+// open in this process until it execs. A test that writes a binary and then
+// runs it therefore fails with ETXTBSY whenever another thread forks inside
+// that window. Every spawn, and every write to a binary this file executes,
+// takes this lock, so no fork can start while such a file is open for writing.
+// A spawn returns only after its child has exec'd, so none outlives the lock.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn output(command: &mut Command) -> Output {
+    let child = {
+        let _spawning = SPAWN.lock().unwrap();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -40,13 +63,13 @@ impl Fixture {
     }
 
     fn generate(&self, extra: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_marmot"))
-            .arg("generate")
-            .args(extra)
-            .current_dir(self.root.path())
-            .env_remove("DATABASE_URL")
-            .output()
-            .unwrap()
+        output(
+            Command::new(env!("CARGO_BIN_EXE_marmot"))
+                .arg("generate")
+                .args(extra)
+                .current_dir(self.root.path())
+                .env_remove("DATABASE_URL"),
+        )
     }
 
     fn run(&self, extra: &[&str]) -> String {
@@ -310,14 +333,17 @@ fn executable_content_change_invalidates_without_a_version_bump() {
     fixture.run(&[]);
     assert!(fixture.run(&[]).contains("Skipped"));
     let binary = fixture.file("marmot-copy");
-    fs::copy(env!("CARGO_BIN_EXE_marmot"), &binary).unwrap();
+    {
+        let _writing = SPAWN.lock().unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_marmot"), &binary).unwrap();
+    }
     let run = || {
-        let result = Command::new(&binary)
-            .arg("generate")
-            .current_dir(fixture.root.path())
-            .env_remove("DATABASE_URL")
-            .output()
-            .unwrap();
+        let result = output(
+            Command::new(&binary)
+                .arg("generate")
+                .current_dir(fixture.root.path())
+                .env_remove("DATABASE_URL"),
+        );
         assert!(
             result.status.success(),
             "{}",
@@ -329,12 +355,15 @@ fn executable_content_change_invalidates_without_a_version_bump() {
         run().contains("Skipped"),
         "identical executable bytes reuse the receipt"
     );
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&binary)
-        .unwrap()
-        .write_all(b"cache identity change")
-        .unwrap();
+    {
+        let _writing = SPAWN.lock().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&binary)
+            .unwrap()
+            .write_all(b"cache identity change")
+            .unwrap();
+    }
     assert!(!run().contains("Skipped"));
     assert!(run().contains("Skipped"));
 }
