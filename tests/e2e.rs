@@ -6,6 +6,16 @@ use marmot::model::ConnectionAccess;
 use marmot::{Config, Error, Target, analyze_project, emit_project};
 use rusqlite::Connection;
 
+fn open_fixture_database(path: &Path) -> Connection {
+    let connection = Connection::open(path).unwrap();
+    // The analyzer opens these temporary files by path. Fixture setup needs no
+    // crash recovery, so skip disk syncs while writing their schemas.
+    connection
+        .pragma_update(None, "synchronous", "OFF")
+        .unwrap();
+    connection
+}
+
 fn write_cargo_manifest(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
     let mut fixture: toml::Value =
@@ -14,9 +24,16 @@ fn write_cargo_manifest(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> s
         .get_mut("dependencies")
         .and_then(|deps| deps.get_mut("rusqlite"))
     {
-        dependency.as_table_mut().unwrap().insert(
+        let dependency = dependency.as_table_mut().unwrap();
+        dependency.insert(
             "version".into(),
             manifest["dependencies"]["rusqlite"]["version"].clone(),
+        );
+        // Marmot enables column metadata. Match it so fixtures with and without
+        // a Marmot dependency reuse the same bundled SQLite compilation.
+        dependency.insert(
+            "features".into(),
+            toml::Value::Array(vec!["bundled".into(), "column_metadata".into()]),
         );
     }
     fs::write(path, toml::to_string(&fixture).unwrap())
@@ -47,7 +64,7 @@ fn write_sql_file(module_path: &Path, file_name: &str, sql: impl AsRef<str>) {
 fn analyzes_and_emits_multiple_colocated_sql_modules() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table users (
@@ -136,7 +153,7 @@ fn analyzes_and_emits_multiple_colocated_sql_modules() {
 fn statement_labels_join_the_path_from_the_configured_source_root() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch("create table users (id integer primary key, name text not null) strict;")
         .unwrap();
     drop(conn);
@@ -179,7 +196,7 @@ fn statement_labels_join_the_path_from_the_configured_source_root() {
 fn named_boolean_constraints_emit_bool_types_for_strict_tables() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table settings (
@@ -233,7 +250,7 @@ fn named_boolean_constraints_emit_bool_types_for_strict_tables() {
 fn scalar_subquery_outputs_generate_nullable_rust_fields() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table carts (id integer primary key);
@@ -293,7 +310,7 @@ fn scalar_subquery_outputs_generate_nullable_rust_fields() {
 fn optional_and_sentinel_filters_generate_expected_parameter_types() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table tasks (
@@ -344,7 +361,7 @@ fn optional_and_sentinel_filters_generate_expected_parameter_types() {
 
 fn temporal_fixture_config(dir: &tempfile::TempDir) -> Config {
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table events (
@@ -494,7 +511,7 @@ fn project_supplied_temporal_module_compiles_without_a_generated_declaration() {
 fn strict_temporal_suffixes_reject_non_text_storage() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table events (
@@ -546,7 +563,7 @@ fn strict_temporal_suffixes_reject_non_text_storage() {
 fn temporal_comparison_expression_infers_datetime_parameter() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table registrations (
@@ -593,7 +610,7 @@ fn temporal_comparison_expression_infers_datetime_parameter() {
 fn temporal_suffix_infers_standalone_parameter_type() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    Connection::open(&database).unwrap();
+    open_fixture_database(&database);
 
     let source_root = dir.path().join("src");
     let module_dir = source_root.join("events");
@@ -628,7 +645,7 @@ fn temporal_suffix_infers_standalone_parameter_type() {
 fn temporal_suffix_survives_storage_cast() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    Connection::open(&database).unwrap();
+    open_fixture_database(&database);
 
     let source_root = dir.path().join("src");
     let module_dir = source_root.join("events");
@@ -663,7 +680,7 @@ fn temporal_suffix_survives_storage_cast() {
 fn sqlite_unixepoch_datetime_infers_integer_parameter() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    Connection::open(&database).unwrap();
+    open_fixture_database(&database);
 
     let source_root = dir.path().join("src");
     let module_dir = source_root.join("events");
@@ -698,7 +715,7 @@ fn sqlite_unixepoch_datetime_infers_integer_parameter() {
 fn conflicting_temporal_parameter_evidence_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table events (
@@ -747,7 +764,7 @@ fn conflicting_temporal_parameter_evidence_is_rejected() {
 fn cte_temporal_alias_infers_datetime_parameter() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table registrations (
@@ -799,7 +816,7 @@ fn cte_temporal_alias_infers_datetime_parameter() {
 fn guarded_nullable_column_emits_non_null_result() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table products (
@@ -841,7 +858,7 @@ fn guarded_nullable_column_emits_non_null_result() {
 fn guarded_distinct_nullable_column_emits_non_null_result() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table products (
@@ -885,7 +902,7 @@ fn guarded_distinct_nullable_column_emits_non_null_result() {
 fn guarded_nullable_column_cast_emits_non_null_result() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table products (
@@ -929,7 +946,7 @@ fn guarded_nullable_column_cast_emits_non_null_result() {
 fn compound_result_stays_nullable_when_any_arm_is_unguarded() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table current_products (
@@ -976,7 +993,7 @@ fn compound_result_stays_nullable_when_any_arm_is_unguarded() {
 fn compound_result_is_non_null_when_every_arm_is_guarded() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table current_products (
@@ -1024,7 +1041,7 @@ fn compound_result_is_non_null_when_every_arm_is_guarded() {
 fn non_null_guards_do_not_leak_across_query_scopes() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     conn.execute_batch(
         "
         create table products (
@@ -1103,7 +1120,7 @@ fn non_null_guards_do_not_leak_across_query_scopes() {
 fn generated_rust_functions_round_trip_against_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    let conn = Connection::open(&database).unwrap();
+    let conn = open_fixture_database(&database);
     create_runtime_schema(&conn);
     drop(conn);
 
@@ -1401,7 +1418,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rusqlite = { features = ["bundled", "column_metadata"] }
+rusqlite = {}
 "#
         .to_owned()
             + &format!("marmot = {{ path = {:?} }}\n", env!("CARGO_MANIFEST_DIR")),
@@ -1530,7 +1547,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-rusqlite = { features = ["bundled", "column_metadata"] }
+rusqlite = {}
 "#
         .to_owned()
             + &format!("marmot = {{ path = {:?} }}\n", env!("CARGO_MANIFEST_DIR")),
@@ -1943,8 +1960,7 @@ mod tests {
 fn value_set_fixture(sql: &str) -> (tempfile::TempDir, Config) {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("app.sqlite3");
-    Connection::open(&database)
-        .unwrap()
+    open_fixture_database(&database)
         .execute_batch(
             "create table notices (id integer primary key, status text not null, previous text);
          create table other (id integer primary key, status text not null);",
@@ -2174,7 +2190,7 @@ fn value_set_rust_emission_compiles_private_and_test_only_types_without_dead_cod
         );
         assert_eq!(generated.contains("enum NoticeStatus"), emission != "none");
         let runtime = config.source_root.parent().unwrap();
-        write_cargo_manifest(runtime.join("Cargo.toml"), "[package]\nname='marmot-visibility-owner'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrusqlite={features=['bundled']}\n").unwrap();
+        write_cargo_manifest(runtime.join("Cargo.toml"), "[package]\nname='marmot-visibility-owner'\nversion='0.0.0'\nedition='2024'\n[workspace]\n[dependencies]\nrusqlite = {}\n").unwrap();
         let body = match emission {
             "always" | "public_adapter" => {
                 "pub fn encode() -> &'static str { value_sets::NoticeStatus::Draft.as_str() }"
@@ -2281,7 +2297,7 @@ version = "0.0.0"
 edition = "2024"
 [workspace]
 [dependencies]
-rusqlite = { features = ["bundled"] }
+rusqlite = {}
 "#,
     )
     .unwrap();
@@ -2438,8 +2454,7 @@ fn value_sets_follow_view_column_identity_without_rewriting_storage() {
         let (_dir, config) = value_set_fixture(&format!(
             "select status from notice_view where status = '{literal}'"
         ));
-        Connection::open(&config.database)
-            .unwrap()
+        open_fixture_database(&config.database)
             .execute_batch("create view notice_view as select status from notices;")
             .unwrap();
         let result = analyze_project(&config);
@@ -2548,8 +2563,7 @@ fn value_sets_preserve_derived_table_projection_identity() {
 fn scoped_fixture() -> (tempfile::TempDir, Vec<Config>) {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("fixture.db");
-    Connection::open(&database)
-        .unwrap()
+    open_fixture_database(&database)
         .execute_batch(include_str!("fixtures/scoped_ids/schema.sql"))
         .unwrap();
     let mut configs = Vec::new();
@@ -2641,7 +2655,7 @@ fn scoped_id_cross_owner_runtime_and_compile_boundaries() {
         } else {
             "scope_home = { path = \"../home\" }\n"
         };
-        write_cargo_manifest(dir.path().join(owner).join("Cargo.toml"),format!("[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nrusqlite = {{ features = [\"bundled\"] }}\n{dependency}")).unwrap();
+        write_cargo_manifest(dir.path().join(owner).join("Cargo.toml"),format!("[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nrusqlite = {{}}\n{dependency}")).unwrap();
         let declaration = if owner == "home" {
             "extern crate self as scope_home;\n#[path = \"generated/sql/scoped_ids.rs\"] pub mod scoped_ids;\n"
         } else {
@@ -2674,7 +2688,7 @@ members = ["home", "gate_a", "gate_b"]
 scope_home = { path = "home" }
 scope_gate_a = { path = "gate_a" }
 scope_gate_b = { path = "gate_b" }
-rusqlite = { features = ["bundled"] }
+rusqlite = {}
 "#,
     )
     .unwrap();
@@ -2731,16 +2745,8 @@ mod tests {
         emit_project(config, &analyze_project(config).unwrap()).unwrap();
     }
     fs::write(binaries.join("scalar.rs"),r#"fn main(){let conn=rusqlite::Connection::open_in_memory().unwrap();let id=scope_gate_b::queries::sql::gate_b(&conn,scope_gate_b::queries::sql::GateBParams{org_id:1,user_id:2,order_id:12}).unwrap().remove(0);let _=id.get();}"#).unwrap();
-    let result = isolated_cargo(dir.path(), &["check", "--bin", "scalar"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
 
-    for (name, source, diagnostic) in [
+    let rejected = [
         (
             "raw",
             r#"fn main(){let conn=rusqlite::Connection::open_in_memory().unwrap(); let _=scope_home::queries::sql::list_children(&conn,scope_home::queries::sql::ListChildrenParams{order_id:12,user_id:2});}"#,
@@ -2766,14 +2772,45 @@ mod tests {
             r#"fn assert_send<T:Send>(){} fn main(){assert_send::<scope_home::scoped_ids::ScopedOrderId<'static>>();}"#,
             "cannot be shared between threads safely",
         ),
-    ] {
+    ];
+    for (name, source, _) in rejected {
         fs::write(binaries.join(format!("{name}.rs")), source).unwrap();
-        let result = isolated_cargo(dir.path(), &["check", "--bin", name])
-            .output()
-            .unwrap();
-        assert!(!result.status.success(), "{name} unexpectedly compiled");
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains(diagnostic), "{name}: {stderr}");
+    }
+    let result = isolated_cargo(
+        dir.path(),
+        &["check", "--bins", "--keep-going", "--message-format=json"],
+    )
+    .output()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let messages: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let compiled = |name: &str| {
+        messages.iter().any(|message| {
+            message["reason"] == "compiler-artifact" && message["target"]["name"] == name
+        })
+    };
+    assert!(!result.status.success(), "invalid scoped IDs compiled");
+    assert!(
+        compiled("scalar"),
+        "scalar did not compile: {stdout}\n{stderr}"
+    );
+    for (name, _, diagnostic) in rejected {
+        assert!(!compiled(name), "{name} unexpectedly compiled");
+        assert!(
+            messages.iter().any(|message| {
+                message["reason"] == "compiler-message"
+                    && message["target"]["name"] == name
+                    && message["message"]["level"] == "error"
+                    && message["message"]["rendered"]
+                        .as_str()
+                        .is_some_and(|rendered| rendered.contains(diagnostic))
+            }),
+            "{name} did not report {diagnostic}: {stdout}\n{stderr}"
+        );
     }
 }
 
@@ -3000,7 +3037,7 @@ edition = "2024"
 [features]
 schema = ["dep:schemars"]
 [dependencies]
-rusqlite = { features = ["bundled"] }
+rusqlite = {}
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ts-rs = "12.0.1"
@@ -3298,7 +3335,7 @@ version = "0.0.0"
 edition = "2024"
 [workspace]
 [dependencies]
-rusqlite = {{ features = ["bundled"] }}
+rusqlite = {{}}
 marmot = {{ path = {:?} }}
 "#,
             env!("CARGO_MANIFEST_DIR")
