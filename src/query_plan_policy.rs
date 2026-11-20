@@ -66,7 +66,10 @@ impl BaselineEntry {
 }
 
 // Count occurrences as well as aliases: one removed scan cannot fund a new
-// independent probe, even when the finding keys are otherwise unchanged.
+// independent probe, even when the finding keys are otherwise unchanged. A read
+// is keyed by its ancestors' details rather than its parent's position, so
+// removing other steps (which renumbers the plan) keeps the surviving reads'
+// budget, while a read that moves under a different ancestor still needs one.
 fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
     if before.len() != after.len() {
         return false;
@@ -79,22 +82,20 @@ fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
                 return false;
             }
             let mut budget = BTreeMap::new();
-            for (parent, detail) in old {
-                if let Some(alias) = detail
-                    .strip_prefix("SCAN ")
-                    .or_else(|| detail.strip_prefix("SEARCH "))
-                    .and_then(|read| read.split_whitespace().next())
-                {
-                    *budget.entry((*parent, alias)).or_insert(0usize) += 1;
+            for (index, (_, detail)) in old.iter().enumerate() {
+                if let Some(alias) = read_alias(detail) {
+                    let Some(ancestors) = ancestor_details(old, index) else {
+                        return false;
+                    };
+                    *budget.entry((ancestors, alias)).or_insert(0usize) += 1;
                 }
             }
-            for (parent, detail) in new {
-                if let Some(alias) = detail
-                    .strip_prefix("SCAN ")
-                    .or_else(|| detail.strip_prefix("SEARCH "))
-                    .and_then(|read| read.split_whitespace().next())
-                {
-                    let Some(count) = budget.get_mut(&(*parent, alias)) else {
+            for (index, (_, detail)) in new.iter().enumerate() {
+                if let Some(alias) = read_alias(detail) {
+                    let Some(ancestors) = ancestor_details(new, index) else {
+                        return false;
+                    };
+                    let Some(count) = budget.get_mut(&(ancestors, alias)) else {
                         return false;
                     };
                     if *count == 0 {
@@ -105,6 +106,29 @@ fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
             }
             true
         })
+}
+
+fn read_alias(detail: &str) -> Option<&str> {
+    detail
+        .strip_prefix("SCAN ")
+        .or_else(|| detail.strip_prefix("SEARCH "))
+        .and_then(|read| read.split_whitespace().next())
+}
+
+// Details of the step's ancestors, nearest first. None for a parent reference
+// outside the plan or a cycle, so a malformed shape never earns a budget.
+fn ancestor_details(steps: &[(Option<usize>, String)], index: usize) -> Option<Vec<&str>> {
+    let mut ancestors = Vec::new();
+    let mut parent = steps.get(index)?.0;
+    while let Some(position) = parent {
+        if ancestors.len() >= steps.len() {
+            return None;
+        }
+        let (grandparent, detail) = steps.get(position)?;
+        ancestors.push(detail.as_str());
+        parent = *grandparent;
+    }
+    Some(ancestors)
 }
 
 // SQL identity fixes alias bindings. Preserve topology and predicates while
@@ -1217,6 +1241,74 @@ mod tests {
         assert!(!previous.permits(&changed));
         improved.findings.insert("sort:new".into(), 1);
         assert!(!previous.permits(&improved));
+    }
+    #[test]
+    fn query_plan_baseline_accepts_removed_leading_steps_by_ancestry_not_position() {
+        let entry = |steps: Vec<(Option<usize>, &str)>, findings: &[(&str, usize)]| BaselineEntry {
+            statement: "src/people.sql#detail".into(),
+            fingerprint: "source".into(),
+            plan_hash: format!("{steps:?}"),
+            findings: findings.iter().map(|(k, v)| ((*k).into(), *v)).collect(),
+            plan_shapes: Some(vec![(
+                None,
+                steps
+                    .into_iter()
+                    .map(|(parent, detail)| (parent, detail.into()))
+                    .collect(),
+            )]),
+            sql_fingerprint: None,
+            foreign_key_searches: BTreeSet::new(),
+        };
+        let person = "SEARCH participants USING INTEGER PRIMARY KEY (rowid=?)";
+        let previous = entry(
+            vec![
+                (None, "SCAN op"),
+                (Some(0), "SEARCH evidence USING INDEX evidence_op (op_id=?)"),
+                (None, person),
+                (Some(2), "SCAN answer LEFT-JOIN"),
+            ],
+            &[("scan:op", 1), ("scan:answer", 1)],
+        );
+        // The leading steps are gone, so the surviving reads move down two positions.
+        let removed = entry(
+            vec![(None, person), (Some(0), "SCAN answer LEFT-JOIN")],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            previous.permits(&removed),
+            "a strict removal keeps the surviving reads' budget"
+        );
+        let moved = entry(
+            vec![(None, person), (None, "SCAN answer LEFT-JOIN")],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            !previous.permits(&moved),
+            "a read under a different ancestor needs its own budget"
+        );
+        let added = entry(
+            vec![
+                (None, person),
+                (Some(0), "SCAN answer LEFT-JOIN"),
+                (
+                    Some(0),
+                    "SEARCH notes USING INDEX notes_person (person_id=?)",
+                ),
+            ],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            !previous.permits(&added),
+            "a removed scan cannot fund a new probe"
+        );
+        let cyclic = entry(
+            vec![(Some(0), "SCAN answer LEFT-JOIN")],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            !previous.permits(&cyclic),
+            "a malformed parent earns no budget"
+        );
     }
     #[test]
     fn query_plan_baseline_ratchets_source_fixes_and_rejects_duplicate_scan_regressions() {
