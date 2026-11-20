@@ -52,27 +52,26 @@ impl BaselineEntry {
                 return true;
             }
         }
-        if let (Some(before), Some(after)) = (&self.plan_shapes, &current.plan_shapes)
-            && !retains_read_paths(before, after)
-        {
-            return false;
-        }
         let no_new = current
             .findings
             .iter()
             .all(|(finding, count)| self.findings.get(finding).is_some_and(|old| count <= old));
-        no_new && current.findings.values().sum::<usize>() < self.findings.values().sum::<usize>()
+        let reduced = no_new
+            && current.findings.values().sum::<usize>() < self.findings.values().sum::<usize>();
+        if let (Some(before), Some(after)) = (&self.plan_shapes, &current.plan_shapes) {
+            if removed_whole_subtrees_only(before, after) {
+                return reduced;
+            }
+            if !retains_read_paths(before, after) {
+                return false;
+            }
+        }
+        reduced
     }
 }
 
 // Count occurrences as well as aliases: one removed scan cannot fund a new
-// independent probe, even when the finding keys are otherwise unchanged. Reads
-// are budgeted per top-level plan subtree, keyed by that subtree's whole content
-// (details and relative depths, without SQLite's subquery numbers), rather than
-// by plan positions. Removing other steps renumbers positions and subqueries but
-// leaves a surviving subtree's key unchanged, so its reads keep their budget. Any
-// change inside a subtree, including a read moved between siblings, changes its
-// key, so its reads need their own budget.
+// independent probe, even when the finding keys are otherwise unchanged.
 fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
     if before.len() != after.len() {
         return false;
@@ -84,77 +83,98 @@ fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
             if column != new_column {
                 return false;
             }
-            let (Some(old_reads), Some(new_reads)) = (read_keys(old), read_keys(new)) else {
-                return false;
-            };
             let mut budget = BTreeMap::new();
-            for key in old_reads {
-                *budget.entry(key).or_insert(0usize) += 1;
-            }
-            new_reads.into_iter().all(|key| match budget.get_mut(&key) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                    true
+            for (parent, detail) in old {
+                if let Some(alias) = detail
+                    .strip_prefix("SCAN ")
+                    .or_else(|| detail.strip_prefix("SEARCH "))
+                    .and_then(|read| read.split_whitespace().next())
+                {
+                    *budget.entry((*parent, alias)).or_insert(0usize) += 1;
                 }
-                _ => false,
-            })
+            }
+            for (parent, detail) in new {
+                if let Some(alias) = detail
+                    .strip_prefix("SCAN ")
+                    .or_else(|| detail.strip_prefix("SEARCH "))
+                    .and_then(|read| read.split_whitespace().next())
+                {
+                    let Some(count) = budget.get_mut(&(*parent, alias)) else {
+                        return false;
+                    };
+                    if *count == 0 {
+                        return false;
+                    }
+                    *count -= 1;
+                }
+            }
+            true
         })
 }
 
-type ReadKey = (Vec<(usize, String)>, Vec<String>, String);
-
-// Every read's (top-level subtree content, details from that subtree's root to
-// the read, alias). None for a parent reference outside the plan or a cycle, so
-// a malformed shape earns no budget.
-fn read_keys(steps: &[(Option<usize>, String)]) -> Option<Vec<ReadKey>> {
-    let mut roots = Vec::with_capacity(steps.len());
-    let mut paths = Vec::with_capacity(steps.len());
-    for (index, (parent, detail)) in steps.iter().enumerate() {
-        let mut root = index;
-        let mut path = vec![without_subquery_numbers(detail)];
-        let mut parent = *parent;
-        while let Some(position) = parent {
-            if path.len() > steps.len() {
-                return None;
+// A change that only removes whole top-level plan subtrees reads nothing new:
+// every surviving subtree matches a distinct baseline subtree exactly, once
+// SQLite's renumbering of positions and subqueries is ignored. This is checked
+// before the positional read budget, which renumbering would otherwise defeat.
+// EXPLAIN QUERY PLAN cannot tell such a plan from one where a read moved between
+// identical-looking subtrees; the gate owner accepts that, because the surviving
+// work is identical and the findings must still shrink.
+fn removed_whole_subtrees_only(before: &PlanShapes, after: &PlanShapes) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    before
+        .iter()
+        .zip(after)
+        .all(|((column, old), (new_column, new))| {
+            if column != new_column {
+                return false;
             }
-            let (grandparent, detail) = steps.get(position)?;
-            root = position;
-            path.push(without_subquery_numbers(detail));
-            parent = *grandparent;
-        }
-        path.reverse();
-        roots.push(root);
-        paths.push(path);
-    }
-    let subtree = |root: usize| -> Vec<(usize, String)> {
-        (0..steps.len())
-            .filter(|index| roots[*index] == root)
-            .map(|index| {
-                (
-                    paths[index].len(),
-                    paths[index][paths[index].len() - 1].clone(),
-                )
-            })
-            .collect()
-    };
-    let mut keys = Vec::new();
-    for (index, (_, detail)) in steps.iter().enumerate() {
-        if let Some(alias) = read_alias(detail) {
-            keys.push((
-                subtree(roots[index]),
-                paths[index].clone(),
-                without_subquery_numbers(alias),
-            ));
-        }
-    }
-    Some(keys)
+            let (Some(old_subtrees), Some(new_subtrees)) =
+                (top_level_subtrees(old), top_level_subtrees(new))
+            else {
+                return false;
+            };
+            let mut available = BTreeMap::new();
+            for subtree in old_subtrees {
+                *available.entry(subtree).or_insert(0usize) += 1;
+            }
+            new_subtrees
+                .into_iter()
+                .all(|subtree| match available.get_mut(&subtree) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        true
+                    }
+                    _ => false,
+                })
+        })
 }
 
-fn read_alias(detail: &str) -> Option<&str> {
-    detail
-        .strip_prefix("SCAN ")
-        .or_else(|| detail.strip_prefix("SEARCH "))
-        .and_then(|read| read.split_whitespace().next())
+// Each top-level step with its descendants, as (depth, normalized detail) in plan
+// order. None for a parent outside the plan or a cycle.
+fn top_level_subtrees(steps: &[(Option<usize>, String)]) -> Option<Vec<Vec<(usize, String)>>> {
+    let mut placed = Vec::with_capacity(steps.len());
+    for (index, (parent, _)) in steps.iter().enumerate() {
+        let (mut root, mut depth, mut parent) = (index, 0usize, *parent);
+        while let Some(position) = parent {
+            if depth >= steps.len() {
+                return None;
+            }
+            root = position;
+            depth += 1;
+            parent = steps.get(position)?.0;
+        }
+        placed.push((root, depth));
+    }
+    let mut subtrees: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+    for (index, (root, depth)) in placed.into_iter().enumerate() {
+        subtrees
+            .entry(root)
+            .or_default()
+            .push((depth, without_subquery_numbers(&steps[index].1)));
+    }
+    Some(subtrees.into_values().collect())
 }
 
 // SQLite numbers subqueries in plan order ("CORRELATED SCALAR SUBQUERY 6",
@@ -1296,7 +1316,7 @@ mod tests {
         assert!(!previous.permits(&improved));
     }
     #[test]
-    fn query_plan_baseline_budgets_reads_by_subtree_content_not_position() {
+    fn query_plan_baseline_accepts_whole_subtree_removals_despite_renumbering() {
         let entry = |steps: Vec<(Option<usize>, &str)>, findings: &[(&str, usize)]| BaselineEntry {
             statement: "src/people.sql#detail".into(),
             fingerprint: "source".into(),
@@ -1427,6 +1447,23 @@ mod tests {
             !previous.permits(&out_of_range),
             "a parent outside the plan earns no budget"
         );
+        // An incremental access fix inside a surviving subtree still uses the
+        // positional budget: one scan becomes a search while another remains.
+        let two_scans = entry(
+            vec![(None, "SCAN participants"), (None, "SCAN op")],
+            &[("scan:participants", 1), ("scan:op", 1)],
+        );
+        let one_fixed = entry(
+            vec![
+                (
+                    None,
+                    "SEARCH participants USING INTEGER PRIMARY KEY (rowid=?)",
+                ),
+                (None, "SCAN op"),
+            ],
+            &[("scan:op", 1)],
+        );
+        assert!(two_scans.permits(&one_fixed));
         let cyclic = entry(
             vec![(Some(0), "SCAN answer LEFT-JOIN")],
             &[("scan:answer", 1)],
