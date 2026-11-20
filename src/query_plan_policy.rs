@@ -66,10 +66,13 @@ impl BaselineEntry {
 }
 
 // Count occurrences as well as aliases: one removed scan cannot fund a new
-// independent probe, even when the finding keys are otherwise unchanged. A read
-// is keyed by its ancestors' details rather than its parent's position, so
-// removing other steps (which renumbers the plan) keeps the surviving reads'
-// budget, while a read that moves under a different ancestor still needs one.
+// independent probe, even when the finding keys are otherwise unchanged. Reads
+// are budgeted per top-level plan subtree, keyed by that subtree's whole content
+// (details and relative depths, without SQLite's subquery numbers), rather than
+// by plan positions. Removing other steps renumbers positions and subqueries but
+// leaves a surviving subtree's key unchanged, so its reads keep their budget. Any
+// change inside a subtree, including a read moved between siblings, changes its
+// key, so its reads need their own budget.
 fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
     if before.len() != after.len() {
         return false;
@@ -81,31 +84,70 @@ fn retains_read_paths(before: &PlanShapes, after: &PlanShapes) -> bool {
             if column != new_column {
                 return false;
             }
+            let (Some(old_reads), Some(new_reads)) = (read_keys(old), read_keys(new)) else {
+                return false;
+            };
             let mut budget = BTreeMap::new();
-            for (index, (_, detail)) in old.iter().enumerate() {
-                if let Some(alias) = read_alias(detail) {
-                    let Some(ancestors) = ancestor_details(old, index) else {
-                        return false;
-                    };
-                    *budget.entry((ancestors, alias)).or_insert(0usize) += 1;
-                }
+            for key in old_reads {
+                *budget.entry(key).or_insert(0usize) += 1;
             }
-            for (index, (_, detail)) in new.iter().enumerate() {
-                if let Some(alias) = read_alias(detail) {
-                    let Some(ancestors) = ancestor_details(new, index) else {
-                        return false;
-                    };
-                    let Some(count) = budget.get_mut(&(ancestors, alias)) else {
-                        return false;
-                    };
-                    if *count == 0 {
-                        return false;
-                    }
+            new_reads.into_iter().all(|key| match budget.get_mut(&key) {
+                Some(count) if *count > 0 => {
                     *count -= 1;
+                    true
                 }
-            }
-            true
+                _ => false,
+            })
         })
+}
+
+type ReadKey = (Vec<(usize, String)>, Vec<String>, String);
+
+// Every read's (top-level subtree content, details from that subtree's root to
+// the read, alias). None for a parent reference outside the plan or a cycle, so
+// a malformed shape earns no budget.
+fn read_keys(steps: &[(Option<usize>, String)]) -> Option<Vec<ReadKey>> {
+    let mut roots = Vec::with_capacity(steps.len());
+    let mut paths = Vec::with_capacity(steps.len());
+    for (index, (parent, detail)) in steps.iter().enumerate() {
+        let mut root = index;
+        let mut path = vec![without_subquery_numbers(detail)];
+        let mut parent = *parent;
+        while let Some(position) = parent {
+            if path.len() > steps.len() {
+                return None;
+            }
+            let (grandparent, detail) = steps.get(position)?;
+            root = position;
+            path.push(without_subquery_numbers(detail));
+            parent = *grandparent;
+        }
+        path.reverse();
+        roots.push(root);
+        paths.push(path);
+    }
+    let subtree = |root: usize| -> Vec<(usize, String)> {
+        (0..steps.len())
+            .filter(|index| roots[*index] == root)
+            .map(|index| {
+                (
+                    paths[index].len(),
+                    paths[index][paths[index].len() - 1].clone(),
+                )
+            })
+            .collect()
+    };
+    let mut keys = Vec::new();
+    for (index, (_, detail)) in steps.iter().enumerate() {
+        if let Some(alias) = read_alias(detail) {
+            keys.push((
+                subtree(roots[index]),
+                paths[index].clone(),
+                without_subquery_numbers(alias),
+            ));
+        }
+    }
+    Some(keys)
 }
 
 fn read_alias(detail: &str) -> Option<&str> {
@@ -115,24 +157,9 @@ fn read_alias(detail: &str) -> Option<&str> {
         .and_then(|read| read.split_whitespace().next())
 }
 
-// Details of the step's ancestors, nearest first. None for a parent reference
-// outside the plan or a cycle, so a malformed shape never earns a budget.
-fn ancestor_details(steps: &[(Option<usize>, String)], index: usize) -> Option<Vec<String>> {
-    let mut ancestors = Vec::new();
-    let mut parent = steps.get(index)?.0;
-    while let Some(position) = parent {
-        if ancestors.len() >= steps.len() {
-            return None;
-        }
-        let (grandparent, detail) = steps.get(position)?;
-        ancestors.push(without_subquery_numbers(detail));
-        parent = *grandparent;
-    }
-    Some(ancestors)
-}
-
-// SQLite numbers subqueries in plan order ("CORRELATED SCALAR SUBQUERY 6"), so
-// removing an earlier subquery renumbers the later ones without changing them.
+// SQLite numbers subqueries in plan order ("CORRELATED SCALAR SUBQUERY 6",
+// "MATERIALIZE (subquery-3)"), so removing an earlier one renumbers the later
+// ones without changing them.
 fn without_subquery_numbers(detail: &str) -> String {
     let mut words = Vec::new();
     let mut after_subquery = false;
@@ -142,7 +169,17 @@ fn without_subquery_numbers(detail: &str) -> String {
             continue;
         }
         after_subquery = word == "SUBQUERY";
-        words.push(word);
+        match word
+            .strip_prefix("(subquery-")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            Some(number)
+                if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                words.push("(subquery)")
+            }
+            _ => words.push(word),
+        }
     }
     words.join(" ")
 }
@@ -1259,7 +1296,7 @@ mod tests {
         assert!(!previous.permits(&improved));
     }
     #[test]
-    fn query_plan_baseline_accepts_removed_leading_steps_by_ancestry_not_position() {
+    fn query_plan_baseline_budgets_reads_by_subtree_content_not_position() {
         let entry = |steps: Vec<(Option<usize>, &str)>, findings: &[(&str, usize)]| BaselineEntry {
             statement: "src/people.sql#detail".into(),
             fingerprint: "source".into(),
@@ -1323,6 +1360,72 @@ mod tests {
         assert!(
             !previous.permits(&added),
             "a removed scan cannot fund a new probe"
+        );
+        let siblings = entry(
+            vec![
+                (None, "CORRELATED SCALAR SUBQUERY 1"),
+                (Some(0), "SCAN answer"),
+                (None, "CORRELATED SCALAR SUBQUERY 2"),
+                (Some(2), "SCAN op"),
+            ],
+            &[("scan:answer", 1), ("scan:op", 1)],
+        );
+        // The read joins a sibling that keeps its own scan: a new probe there.
+        let moved_to_sibling = entry(
+            vec![
+                (None, "CORRELATED SCALAR SUBQUERY 1"),
+                (None, "CORRELATED SCALAR SUBQUERY 2"),
+                (Some(1), "SCAN op"),
+                (Some(1), "SCAN answer"),
+            ],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            !siblings.permits(&moved_to_sibling),
+            "a read moved to a same-kind sibling needs its own budget"
+        );
+        let derived = entry(
+            vec![
+                (None, "CO-ROUTINE (subquery-1)"),
+                (Some(0), "SCAN op"),
+                (None, "MATERIALIZE (subquery-3)"),
+                (Some(2), "SCAN answer"),
+                (None, "SCAN (subquery-3)"),
+            ],
+            &[("scan:op", 1), ("scan:answer", 1)],
+        );
+        let derived_removed = entry(
+            vec![
+                (None, "MATERIALIZE (subquery-1)"),
+                (Some(0), "SCAN answer"),
+                (None, "SCAN (subquery-1)"),
+            ],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            derived.permits(&derived_removed),
+            "renumbered derived tables keep their reads' budget"
+        );
+        // Removing a whole same-kind sibling (the reported case) keeps the
+        // survivor's budget: its subtree content is unchanged.
+        let same_kind = entry(
+            vec![
+                (None, "MATERIALIZE (subquery-1)"),
+                (Some(0), "SCAN op"),
+                (None, "MATERIALIZE (subquery-3)"),
+                (Some(2), "SCAN answer"),
+                (None, "SCAN (subquery-3)"),
+            ],
+            &[("scan:op", 1), ("scan:answer", 1)],
+        );
+        assert!(same_kind.permits(&derived_removed));
+        let out_of_range = entry(
+            vec![(None, person), (Some(9), "SCAN answer LEFT-JOIN")],
+            &[("scan:answer", 1)],
+        );
+        assert!(
+            !previous.permits(&out_of_range),
+            "a parent outside the plan earns no budget"
         );
         let cyclic = entry(
             vec![(Some(0), "SCAN answer LEFT-JOIN")],
