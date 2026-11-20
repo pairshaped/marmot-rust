@@ -117,7 +117,7 @@ fn read_alias(detail: &str) -> Option<&str> {
 
 // Details of the step's ancestors, nearest first. None for a parent reference
 // outside the plan or a cycle, so a malformed shape never earns a budget.
-fn ancestor_details(steps: &[(Option<usize>, String)], index: usize) -> Option<Vec<&str>> {
+fn ancestor_details(steps: &[(Option<usize>, String)], index: usize) -> Option<Vec<String>> {
     let mut ancestors = Vec::new();
     let mut parent = steps.get(index)?.0;
     while let Some(position) = parent {
@@ -125,10 +125,26 @@ fn ancestor_details(steps: &[(Option<usize>, String)], index: usize) -> Option<V
             return None;
         }
         let (grandparent, detail) = steps.get(position)?;
-        ancestors.push(detail.as_str());
+        ancestors.push(without_subquery_numbers(detail));
         parent = *grandparent;
     }
     Some(ancestors)
+}
+
+// SQLite numbers subqueries in plan order ("CORRELATED SCALAR SUBQUERY 6"), so
+// removing an earlier subquery renumbers the later ones without changing them.
+fn without_subquery_numbers(detail: &str) -> String {
+    let mut words = Vec::new();
+    let mut after_subquery = false;
+    for word in detail.split_whitespace() {
+        if after_subquery && word.bytes().all(|byte| byte.is_ascii_digit()) {
+            after_subquery = false;
+            continue;
+        }
+        after_subquery = word == "SUBQUERY";
+        words.push(word);
+    }
+    words.join(" ")
 }
 
 // SQL identity fixes alias bindings. Preserve topology and predicates while
@@ -1265,13 +1281,19 @@ mod tests {
                 (None, "SCAN op"),
                 (Some(0), "SEARCH evidence USING INDEX evidence_op (op_id=?)"),
                 (None, person),
-                (Some(2), "SCAN answer LEFT-JOIN"),
+                (Some(2), "CORRELATED SCALAR SUBQUERY 6"),
+                (Some(3), "SCAN answer LEFT-JOIN"),
             ],
             &[("scan:op", 1), ("scan:answer", 1)],
         );
-        // The leading steps are gone, so the surviving reads move down two positions.
+        // The leading steps are gone, so the surviving reads move down two
+        // positions and SQLite renumbers the surviving subquery.
         let removed = entry(
-            vec![(None, person), (Some(0), "SCAN answer LEFT-JOIN")],
+            vec![
+                (None, person),
+                (Some(0), "CORRELATED SCALAR SUBQUERY 3"),
+                (Some(1), "SCAN answer LEFT-JOIN"),
+            ],
             &[("scan:answer", 1)],
         );
         assert!(
@@ -1279,7 +1301,7 @@ mod tests {
             "a strict removal keeps the surviving reads' budget"
         );
         let moved = entry(
-            vec![(None, person), (None, "SCAN answer LEFT-JOIN")],
+            vec![(None, person), (Some(0), "SCAN answer LEFT-JOIN")],
             &[("scan:answer", 1)],
         );
         assert!(
@@ -1289,9 +1311,10 @@ mod tests {
         let added = entry(
             vec![
                 (None, person),
-                (Some(0), "SCAN answer LEFT-JOIN"),
+                (Some(0), "CORRELATED SCALAR SUBQUERY 3"),
+                (Some(1), "SCAN answer LEFT-JOIN"),
                 (
-                    Some(0),
+                    Some(1),
                     "SEARCH notes USING INDEX notes_person (person_id=?)",
                 ),
             ],
