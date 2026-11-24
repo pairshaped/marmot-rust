@@ -111,12 +111,29 @@ pub fn validate_connection(
     connection: &Connection,
     config: &ValidationConfig,
 ) -> Result<ValidationReport, ValidationError> {
-    let checks = vec![
-        integrity_check(connection, config.integrity_mode),
-        foreign_key_check(connection),
-        view_check(connection, &config.source_root),
-        migration_check(connection, &config.migrations_dir, &config.migration_table),
-    ];
+    validate_connection_with_steps(connection, config, &mut |_| {})
+}
+
+/// Like `validate_connection`, and calls `step` with each check's name just before
+/// it starts, so a caller can log where the time goes.
+pub fn validate_connection_with_steps(
+    connection: &Connection,
+    config: &ValidationConfig,
+    step: &mut dyn FnMut(&str),
+) -> Result<ValidationReport, ValidationError> {
+    let integrity_name = match config.integrity_mode {
+        IntegrityMode::Quick => "quick_check",
+        IntegrityMode::Full => "integrity_check",
+    };
+    step(integrity_name);
+    let integrity = integrity_check(connection, config.integrity_mode);
+    step("foreign_keys");
+    let foreign_keys = foreign_key_check(connection);
+    step("views");
+    let views = view_check(connection, &config.source_root);
+    step("migrations");
+    let migrations = migration_check(connection, &config.migrations_dir, &config.migration_table);
+    let checks = vec![integrity, foreign_keys, views, migrations];
     let runtime = runtime_report(connection)?;
 
     Ok(ValidationReport {
