@@ -35,6 +35,8 @@ pub struct FileConfig {
     pub structural_triggers: BTreeSet<String>,
     /// When configured, generated bindings are crate-visible unless listed here.
     pub public_bindings: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// Generated structs that hold data unsuitable for Debug output, by SQL module.
+    pub no_debug_bindings: BTreeMap<String, BTreeSet<String>>,
     pub temporal: TemporalConfig,
 }
 
@@ -140,6 +142,9 @@ pub enum ConfigError {
     #[error("invalid public_bindings config: {0}")]
     InvalidPublicBindings(String),
 
+    #[error("invalid no_debug_bindings config: {0}")]
+    InvalidNoDebugBindings(String),
+
     #[error(
         "output {output} is the source root; it must be a folder below it, because Marmot removes stale generated Rust from the shared output folder"
     )]
@@ -185,7 +190,11 @@ impl FileConfig {
                 .into_iter()
                 .collect(),
             temporal: toml_temporal_config(marmot)?,
-            public_bindings: public_bindings(marmot)?,
+            public_bindings: binding_lists(marmot, "public_bindings")
+                .map_err(ConfigError::InvalidPublicBindings)?,
+            no_debug_bindings: binding_lists(marmot, "no_debug_bindings")
+                .map_err(ConfigError::InvalidNoDebugBindings)?
+                .unwrap_or_default(),
         })
     }
 
@@ -208,34 +217,29 @@ impl FileConfig {
     }
 }
 
-fn public_bindings(
+fn binding_lists(
     marmot: Option<&toml::Value>,
-) -> Result<Option<BTreeMap<String, BTreeSet<String>>>, ConfigError> {
-    let Some(value) = marmot.and_then(|table| table.get("public_bindings")) else {
+    key: &str,
+) -> Result<Option<BTreeMap<String, BTreeSet<String>>>, String> {
+    let Some(value) = marmot.and_then(|table| table.get(key)) else {
         return Ok(None);
     };
     let table = value
         .as_table()
-        .ok_or_else(|| ConfigError::InvalidPublicBindings("expected a module table".into()))?;
+        .ok_or_else(|| "expected a module table".to_string())?;
     let mut bindings = BTreeMap::new();
     for (module, value) in table {
-        let array = value.as_array().ok_or_else(|| {
-            ConfigError::InvalidPublicBindings(format!("{module}: expected an array"))
-        })?;
+        let array = value
+            .as_array()
+            .ok_or_else(|| format!("{module}: expected an array"))?;
         let mut names = BTreeSet::new();
         for value in array {
             let name = value
                 .as_str()
                 .filter(|name| !name.is_empty())
-                .ok_or_else(|| {
-                    ConfigError::InvalidPublicBindings(format!(
-                        "{module}: expected a nonempty item name"
-                    ))
-                })?;
+                .ok_or_else(|| format!("{module}: expected a nonempty item name"))?;
             if !names.insert(name.to_owned()) {
-                return Err(ConfigError::InvalidPublicBindings(format!(
-                    "{module}: duplicate {name}"
-                )));
+                return Err(format!("{module}: duplicate {name}"));
             }
         }
         bindings.insert(module.clone(), names);

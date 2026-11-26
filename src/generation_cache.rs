@@ -236,6 +236,7 @@ mod tests {
             view_source_root: source.clone(),
             serialize_modules: Default::default(),
             public_bindings: None,
+            no_debug_bindings: Default::default(),
             auxiliary_inputs: vec![],
             statement_labels,
         };
@@ -294,6 +295,7 @@ mod tests {
             view_source_root: source.clone(),
             serialize_modules: Default::default(),
             public_bindings: None,
+            no_debug_bindings: Default::default(),
             auxiliary_inputs: vec![],
             statement_labels: false,
         };

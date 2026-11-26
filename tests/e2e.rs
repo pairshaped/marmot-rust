@@ -186,6 +186,7 @@ fn statement_labels_join_the_path_from_the_configured_source_root() {
         &Default::default(),
         &[],
         None,
+        &Default::default(),
         true,
     )
     .unwrap();

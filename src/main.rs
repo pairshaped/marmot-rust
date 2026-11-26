@@ -559,6 +559,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &target.serialize_modules,
                     &definitions,
                     target.public_bindings.as_ref(),
+                    &target.no_debug_bindings,
                     target.statement_labels,
                 )?;
                 let audit = views::audit_database_with_init_sql(
@@ -900,6 +901,7 @@ struct AnalysisTarget {
     view_source_root: PathBuf,
     serialize_modules: BTreeSet<String>,
     public_bindings: Option<BTreeMap<String, BTreeSet<String>>>,
+    no_debug_bindings: BTreeMap<String, BTreeSet<String>>,
     auxiliary_inputs: Vec<PathBuf>,
     statement_labels: bool,
 }
@@ -936,6 +938,7 @@ fn configs(args: Args, file_config: &FileConfig) -> Result<Vec<AnalysisTarget>, 
                 init_sql: database_target.init_sql,
                 serialize_modules: file_config.serialize_modules.clone(),
                 public_bindings: file_config.public_bindings.clone(),
+                no_debug_bindings: file_config.no_debug_bindings.clone(),
                 auxiliary_inputs: [
                     Some(
                         database_target

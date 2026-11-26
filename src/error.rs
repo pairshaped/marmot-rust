@@ -141,6 +141,10 @@ pub enum Error {
         reason: String,
     },
 
+    InvalidBindingDebug {
+        reason: String,
+    },
+
     InvalidBindingVisibility {
         reason: String,
     },
@@ -175,6 +179,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidScope { reason } => write!(f, "invalid scoped ID: {reason}"),
+            Self::InvalidBindingDebug { reason } => {
+                write!(f, "invalid no_debug_bindings: {reason}")
+            }
             Self::InvalidBindingVisibility { reason } => {
                 write!(f, "invalid binding visibility: {reason}")
             }

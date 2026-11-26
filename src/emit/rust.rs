@@ -28,6 +28,7 @@ pub(super) fn render_project(
     project: &Project,
     serialize_modules: &BTreeSet<String>,
     public_bindings: Option<&BTreeMap<String, BTreeSet<String>>>,
+    no_debug_bindings: &BTreeMap<String, BTreeSet<String>>,
     statement_labels: bool,
 ) -> Result<BTreeMap<PathBuf, String>> {
     let mut by_module: BTreeMap<&str, Vec<&Query>> = BTreeMap::new();
@@ -68,6 +69,13 @@ pub(super) fn render_project(
             }
         }
     }
+    for module in no_debug_bindings.keys() {
+        if !by_module.contains_key(module.as_str()) {
+            return Err(Error::InvalidBindingDebug {
+                reason: format!("unknown SQL module {module}"),
+            });
+        }
+    }
     for (module, queries) in by_module {
         let path = adjacent_binding_path(queries[0]);
         let mut content = render_module(
@@ -78,6 +86,9 @@ pub(super) fn render_project(
         )?;
         if serialize_modules.contains(module) {
             content = add_serialize_to_row_structs(content);
+        }
+        if let Some(bindings) = no_debug_bindings.get(module) {
+            omit_debug_from_structs(&mut content, bindings)?;
         }
         if let Some(bindings) = public_bindings {
             content = super::visibility::apply(
@@ -246,6 +257,58 @@ fn add_serialize_to_row_structs(content: String) -> String {
         "#[derive(Debug, Clone, PartialEq)]\npub struct ",
         "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct ",
     )
+}
+
+fn omit_debug_from_structs(source: &mut String, names: &BTreeSet<String>) -> Result<()> {
+    use syn::spanned::Spanned as _;
+
+    let syntax = syn::parse_file(source).map_err(|error| Error::InvalidBindingDebug {
+        reason: error.to_string(),
+    })?;
+    let mut line_offsets = vec![0];
+    line_offsets.extend(source.match_indices('\n').map(|(index, _)| index + 1));
+
+    let mut remaining = names.clone();
+    let mut removals = Vec::new();
+    for item in syntax.items {
+        let syn::Item::Struct(item) = item else {
+            continue;
+        };
+        let name = item.ident.to_string();
+        if !remaining.remove(&name) {
+            continue;
+        }
+        let attribute = item
+            .attrs
+            .iter()
+            .find(|attr| attr.path().is_ident("derive"))
+            .ok_or_else(|| Error::InvalidBindingDebug {
+                reason: format!("{name} does not derive Debug"),
+            })?;
+        let span = attribute.span();
+        let start = line_offsets[span.start().line - 1] + span.start().column;
+        let end = line_offsets[span.end().line - 1] + span.end().column;
+        match &source[start..end] {
+            "#[derive(Debug)]" => removals.push(start..end),
+            derive if derive.starts_with("#[derive(Debug, ") => {
+                removals.push(start + "#[derive(".len()..start + "#[derive(Debug, ".len());
+            }
+            _ => {
+                return Err(Error::InvalidBindingDebug {
+                    reason: format!("{name} does not derive Debug"),
+                });
+            }
+        }
+    }
+    if let Some(name) = remaining.first() {
+        return Err(Error::InvalidBindingDebug {
+            reason: format!("unknown generated struct {name}"),
+        });
+    }
+    for range in removals.into_iter().rev() {
+        source.replace_range(range, "");
+    }
+    Ok(())
 }
 
 fn render_temporal_module() -> &'static str {
@@ -1655,6 +1718,28 @@ mod tests {
         let output = render_module("users.sql", vec![&query], None, false).unwrap();
 
         assert!(output.contains("params![params.param, params.param_2]"));
+    }
+
+    #[test]
+    fn no_debug_bindings_preserves_other_derives_and_rejects_unknown_structs() {
+        let mut source = concat!(
+            "#[derive(Debug)]\npub struct PrivateParams;\n",
+            "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\npub struct PrivateRow;\n",
+            "#[derive(Debug, Clone, PartialEq)]\npub struct PublicRow;\n",
+        )
+        .to_owned();
+        let names = BTreeSet::from(["PrivateParams".into(), "PrivateRow".into()]);
+        omit_debug_from_structs(&mut source, &names).unwrap();
+        assert!(source.starts_with("\npub struct PrivateParams;"));
+        assert!(
+            source
+                .contains("#[derive(Clone, PartialEq, serde::Serialize)]\npub struct PrivateRow;")
+        );
+        assert!(source.contains("#[derive(Debug, Clone, PartialEq)]\npub struct PublicRow;"));
+        syn::parse_file(&source).unwrap();
+        assert!(
+            omit_debug_from_structs(&mut source, &BTreeSet::from(["UnknownRow".into()])).is_err()
+        );
     }
 
     #[test]

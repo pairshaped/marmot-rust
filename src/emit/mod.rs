@@ -1,7 +1,7 @@
 mod rust;
 mod visibility;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::config::{Config, Target};
@@ -56,7 +56,15 @@ pub fn emit_project_with_serialize_modules(
     project: &Project,
     serialize_modules: &BTreeSet<String>,
 ) -> Result<()> {
-    emit(config, project, serialize_modules, None, None, false)
+    emit(
+        config,
+        project,
+        serialize_modules,
+        None,
+        None,
+        &BTreeMap::new(),
+        false,
+    )
 }
 
 /// Publish one owner's bindings and view installation SQL as one complete
@@ -73,6 +81,7 @@ pub fn emit_project_with_views(
         serialize_modules,
         Some(definitions),
         None,
+        &BTreeMap::new(),
         false,
     )?)
 }
@@ -82,7 +91,8 @@ pub fn emit_project_with_binding_visibility(
     project: &Project,
     serialize_modules: &BTreeSet<String>,
     definitions: &[ViewDefinition],
-    public_bindings: Option<&std::collections::BTreeMap<String, BTreeSet<String>>>,
+    public_bindings: Option<&BTreeMap<String, BTreeSet<String>>>,
+    no_debug_bindings: &BTreeMap<String, BTreeSet<String>>,
     statement_labels: bool,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(emit(
@@ -91,6 +101,7 @@ pub fn emit_project_with_binding_visibility(
         serialize_modules,
         Some(definitions),
         public_bindings,
+        no_debug_bindings,
         statement_labels,
     )?)
 }
@@ -100,7 +111,8 @@ fn emit(
     project: &Project,
     serialize_modules: &BTreeSet<String>,
     definitions: Option<&[ViewDefinition]>,
-    public_bindings: Option<&std::collections::BTreeMap<String, BTreeSet<String>>>,
+    public_bindings: Option<&BTreeMap<String, BTreeSet<String>>>,
+    no_debug_bindings: &BTreeMap<String, BTreeSet<String>>,
     statement_labels: bool,
 ) -> Result<()> {
     let plan = plan(
@@ -109,6 +121,7 @@ fn emit(
         serialize_modules,
         definitions,
         public_bindings,
+        no_debug_bindings,
         statement_labels,
     )?;
     if config.check {
@@ -146,7 +159,8 @@ fn plan(
     project: &Project,
     serialize_modules: &BTreeSet<String>,
     definitions: Option<&[ViewDefinition]>,
-    public_bindings: Option<&std::collections::BTreeMap<String, BTreeSet<String>>>,
+    public_bindings: Option<&BTreeMap<String, BTreeSet<String>>>,
+    no_debug_bindings: &BTreeMap<String, BTreeSet<String>>,
     statement_labels: bool,
 ) -> Result<Plan> {
     let mut plan = match config.target {
@@ -156,6 +170,7 @@ fn plan(
                 project,
                 serialize_modules,
                 public_bindings,
+                no_debug_bindings,
                 statement_labels,
             )?,
             managed: managed_files(config)?,
