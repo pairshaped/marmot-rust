@@ -3,24 +3,44 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
+pub struct SchemaObject {
+    pub kind: String,
+    pub name: String,
+    pub table: String,
+    pub sql: Option<String>,
+}
+
+/// Visit main.sqlite_schema in fingerprint order, including implicit indexes without SQL.
+pub fn visit_objects(
+    conn: &Connection,
+    mut visit: impl FnMut(SchemaObject),
+) -> rusqlite::Result<()> {
+    let mut statement = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(SchemaObject {
+            kind: row.get(0)?,
+            name: row.get(1)?,
+            table: row.get(2)?,
+            sql: row.get(3)?,
+        });
+    }
+    Ok(())
+}
+
 /// Identity of the schema visible to this connection's current read snapshot.
 /// Row data and SQLite's schema-version counter do not affect this identity.
 pub fn fingerprint(conn: &Connection) -> rusqlite::Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    let mut statement =
-        conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name")?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
-    for row in rows {
-        let (kind, name, table, sql) = row?;
-        for value in [Some(kind), Some(name), Some(table), sql] {
+    visit_objects(conn, |object| {
+        for value in [
+            Some(object.kind),
+            Some(object.name),
+            Some(object.table),
+            object.sql,
+        ] {
             match value {
                 Some(value) => {
                     hash.update([1]);
@@ -30,7 +50,7 @@ pub fn fingerprint(conn: &Connection) -> rusqlite::Result<String> {
                 None => hash.update([0]),
             }
         }
-    }
+    })?;
     Ok(format!("{:x}", hash.finalize()))
 }
 
